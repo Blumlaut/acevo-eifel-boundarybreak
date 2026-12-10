@@ -1,0 +1,3 @@
+# only needed for tools/find_oob_check.py (analysis / re-locating after updates)
+capstone>=5.0
+numpy>=1.24
