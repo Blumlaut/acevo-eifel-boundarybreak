@@ -175,14 +175,11 @@ and the new head can be dropped into `HEAD` in `boundarybreak.py`.
 
 ## Caveats
 
-* **Single-player / offline only.** Patching the executable is not something to
-  take onto other people's servers, and server-side rules will override you
-  anyway.
+* **No warranty or guarantee**, you may be banned for using this tool online, despite the game's lack of anticheat.
 * Steam "verify integrity of game files" will restore both files.
 * Back up `AssettoCorsaEVO.exe` before first use if you want belt and braces;
   `--revert` is deterministic, but a copy costs nothing.
-* Beyond the old border there is no scenery — it is an artificial edge, not a
-  road network. You get the void, not new roads.
+* The area beyond the border is obviously unfinished and is not the final product, do not report issues there to kunos.
 
 ## Repository layout
 
