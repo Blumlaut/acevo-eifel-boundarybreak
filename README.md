@@ -10,14 +10,12 @@ Two changes, both handled by the patcher:
 | Deletes the red-striped "map edge" wall geometry | `content.kspkg` |
 | Disables the out-of-bounds respawn | `AssettoCorsaEVO.exe` |
 
-Both are in-place, byte-length preserving and fully reversible.
 
 ## Download
 
 **[ACEVO-Eifel-BoundaryBreak.exe](https://github.com/Blumlaut/acevo-eifel-boundarybreak/releases/latest/download/ACEVO-Eifel-BoundaryBreak.exe)**
 
-**[All releases](https://github.com/Blumlaut/acevo-eifel-boundarybreak/releases)** —
-single-file Windows x64 executable, no Python required, click and run.
+**[All releases](https://github.com/Blumlaut/acevo-eifel-boundarybreak/releases)**
 
 ## Using the patcher
 
