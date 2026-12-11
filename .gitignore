@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 backups/
 *.tmp
+
+# exe build output
+build/
+dist/
+*.spec
+.venv/

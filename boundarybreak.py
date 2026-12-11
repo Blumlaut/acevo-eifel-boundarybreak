@@ -92,22 +92,26 @@ TAIL = bytes.fromhex("83C428C3")  # add rsp, 0x28 ; ret
 INVERT = bytes.fromhex("3401")    # xor al, 1
 
 
+class PatchError(Exception):
+    """Raised instead of SystemExit so the GUI can show the reason."""
+
+
 class PE64:
     def __init__(self, path: str):
         self.path = path
         with open(path, "rb") as f:
             self.data = bytearray(f.read())
         if self.data[:2] != b"MZ":
-            raise SystemExit("not an MZ executable")
+            raise PatchError("not an MZ executable")
         e = struct.unpack_from("<I", self.data, 0x3C)[0]
         if self.data[e:e + 4] != b"PE\0\0":
-            raise SystemExit("not a PE image")
+            raise PatchError("not a PE image")
         coff = e + 4
         machine, nsec = struct.unpack_from("<HH", self.data, coff)
         opt_size = struct.unpack_from("<H", self.data, coff + 16)[0]
         opt = coff + 20
         if struct.unpack_from("<H", self.data, opt)[0] != 0x20B:
-            raise SystemExit("not a PE32+ (x64) image")
+            raise PatchError("not a PE32+ (x64) image")
         self.image_base = struct.unpack_from("<Q", self.data, opt + 24)[0]
         self.size_of_image = struct.unpack_from("<I", self.data, opt + 56)[0]
         self.sections = []
@@ -218,15 +222,84 @@ def locate(pe: PE64):
         return off, text["va"] + (off - lo), "patched"
 
     if not clean and not patched:
-        raise SystemExit(
-            "signature not found.\n"
-            "  The executable was probably updated and the code shape changed.\n"
-            "  Nothing was modified. Re-run tools/find_oob_check.py to re-locate it."
-        )
-    raise SystemExit(
-        f"ambiguous match ({len(clean)} clean / {len(patched)} patched candidates). "
-        "Refusing to patch. Nothing was modified."
+        raise PatchError("signature not found - game updated? Nothing was changed.")
+    raise PatchError(
+        f"ambiguous match ({len(clean)} clean / {len(patched)} patched). Nothing was changed."
     )
+
+
+def _open(path: str):
+    """Open the image and locate the predicate. Returns (pe, offset, rva, state)."""
+    if not os.path.isfile(path):
+        raise PatchError(f"executable not found: {path}")
+    pe = PE64(path)
+    off, rva, state = locate(pe)
+    return pe, off, rva, state
+
+
+def _write3(path: str, off: int, data: bytes) -> None:
+    """Write three bytes in place (no temp file: nothing else needs rewriting)."""
+    try:
+        with open(path, "r+b") as f:
+            f.seek(off)
+            f.write(data)
+    except PermissionError:
+        raise PatchError("cannot write the executable - is the game running?")
+
+
+def inspect(path: str) -> dict:
+    """Locate the predicate and report its state without touching the file."""
+    pe, off, rva, state = _open(path)
+    return {
+        "path": path,
+        "image_base": pe.image_base,
+        "size": len(pe.data),
+        "rva": rva,
+        "offset": off,
+        "state": state,
+        "head": bytes(pe.data[off:off + 3]).hex(),
+    }
+
+
+def apply(path: str, dry_run: bool = False, log=print) -> dict:
+    """Overwrite the predicate head with `xor al, al ; ret`."""
+    pe, off, rva, state = _open(path)
+    log(f"exe        : {path}")
+    log(f"image base : {pe.image_base:#x}")
+    log(f"predicate  : RVA {rva:#x}  (file offset {off:#x})")
+    log(f"state      : {state}")
+
+    if state == "patched":
+        log("already patched, nothing to do")
+        return {"changed": False, "state": "patched"}
+    if dry_run:
+        log(f"[dry-run] would write {PATCH.hex()} over {bytes(pe.data[off:off + 3]).hex()}")
+        return {"changed": False, "state": state, "dry_run": True}
+    if bytes(pe.data[off:off + 3]) != ORIG_HEAD3:
+        raise PatchError("unexpected bytes at function start - nothing written")
+    _write3(path, off, PATCH)
+    log(f"patched: wrote {PATCH.hex()} (xor al, al ; ret)")
+    return {"changed": True, "state": "patched"}
+
+
+def revert(path: str, dry_run: bool = False, log=print) -> dict:
+    """Restore the original `sub rsp, 0x28` bytes."""
+    pe, off, rva, state = _open(path)
+    log(f"exe        : {path}")
+    log(f"predicate  : RVA {rva:#x}  (file offset {off:#x})")
+    log(f"state      : {state}")
+
+    if state == "clean":
+        log("not patched, nothing to do")
+        return {"changed": False, "state": "clean"}
+    if dry_run:
+        log(f"[dry-run] would restore {ORIG_HEAD3.hex()}")
+        return {"changed": False, "state": state, "dry_run": True}
+    if bytes(pe.data[off:off + 3]) != PATCH:
+        raise PatchError("unexpected bytes at function start - nothing written")
+    _write3(path, off, ORIG_HEAD3)
+    log(f"reverted: restored {ORIG_HEAD3.hex()} (sub rsp, 0x28)")
+    return {"changed": True, "state": "clean"}
 
 
 def main() -> int:
@@ -239,56 +312,21 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
-    if not os.path.isfile(a.exe):
-        raise SystemExit(f"executable not found: {a.exe}")
-
-    pe = PE64(a.exe)
-    off, rva, state = locate(pe)
-
-    print(f"exe        : {a.exe}")
-    print(f"image base : {pe.image_base:#x}")
-    print(f"predicate  : RVA {rva:#x}  (file offset {off:#x})")
-    print(f"state      : {state}")
-
-    if a.status:
-        return 0
-
-    if a.apply:
-        if state == "patched":
-            print("already patched, nothing to do")
-            return 0
-        if a.dry_run:
-            print(f"[dry-run] would write {PATCH.hex()} over {bytes(pe.data[off:off+3]).hex()}")
-            return 0
-        if bytes(pe.data[off:off + 3]) != ORIG_HEAD3:
-            raise SystemExit("unexpected bytes at function start, refusing to write")
-        _write3(a.exe, off, PATCH)
-        print(f"patched: wrote {PATCH.hex()} (xor al, al ; ret)")
-        return 0
-
-    if a.revert:
-        if state == "clean":
-            print("not patched, nothing to do")
-            return 0
-        if a.dry_run:
-            print(f"[dry-run] would restore {ORIG_HEAD3.hex()}")
-            return 0
-        if bytes(pe.data[off:off + 3]) != PATCH:
-            raise SystemExit("unexpected bytes at function start, refusing to write")
-        _write3(a.exe, off, ORIG_HEAD3)
-        print(f"reverted: restored {ORIG_HEAD3.hex()} (sub rsp, 0x28)")
-        return 0
-    return 0
-
-
-def _write3(path: str, off: int, data: bytes):
-    """Write three bytes in place (no temp file: nothing else needs rewriting)."""
     try:
-        with open(path, "r+b") as f:
-            f.seek(off)
-            f.write(data)
-    except PermissionError:
-        raise SystemExit("cannot write the executable - close Assetto Corsa EVO and retry")
+        if a.status:
+            info = inspect(a.exe)
+            print(f"exe        : {info['path']}")
+            print(f"image base : {info['image_base']:#x}")
+            print(f"predicate  : RVA {info['rva']:#x}  (file offset {info['offset']:#x})")
+            print(f"state      : {info['state']}")
+        elif a.apply:
+            apply(a.exe, dry_run=a.dry_run)
+        else:
+            revert(a.exe, dry_run=a.dry_run)
+    except PatchError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

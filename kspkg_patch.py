@@ -38,6 +38,9 @@ Usage
     python kspkg_patch.py --status
     python kspkg_patch.py --apply
     python kspkg_patch.py --revert
+
+Backups of the original meshes are written to
+%LOCALAPPDATA%\\acevo-eifel-boundarybreak\\backups (override with AC_EVO_BACKUPS).
 """
 from __future__ import annotations
 
@@ -65,9 +68,26 @@ REPLACEMENT = r"content\tracks\eifel\objects\interactive_locations\wall_plane_2x
 
 PAD_FIELD = 4095  # unknown protobuf field number used for padding
 
+# shown whenever a revert cannot be completed; Steam restores the depot files
+STEAM_FIX = ("Steam: right-click Assetto Corsa EVO -> Properties -> Installed Files "
+             "-> Verify integrity of game files.")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-BACKUP_DIR = os.path.join(HERE, "backups")
-MANIFEST = os.path.join(BACKUP_DIR, "manifest.json")
+# older versions of this tool kept backups next to the script; keep reading them
+LEGACY_BACKUP_DIR = os.path.join(HERE, "backups")
+
+
+class PatchError(Exception):
+    """Raised instead of SystemExit so the GUI can show the reason."""
+
+
+def backup_root() -> str:
+    """Persistent location for the original mesh blobs and their manifest."""
+    env = os.environ.get("AC_EVO_BACKUPS")
+    if env:
+        return os.path.abspath(env)
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "acevo-eifel-boundarybreak", "backups")
 
 
 def fnv1a64(data: bytes) -> int:
@@ -170,20 +190,176 @@ def pad_protobuf(data: bytes, size: int) -> bytes:
 
 
 def load_manifest() -> dict:
-    if os.path.exists(MANIFEST):
-        with open(MANIFEST) as f:
-            return json.load(f)
-    return {}
+    """Merge the current manifest with any legacy one, remembering where it came from."""
+    out = {}
+    for d in (backup_root(), LEGACY_BACKUP_DIR):
+        p = os.path.join(d, "manifest.json")
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            continue
+        for k, rec in m.items():
+            if k in out:
+                continue
+            rec = dict(rec)
+            rec.setdefault("backup_dir", d)
+            out[k] = rec
+    return out
 
 
 def save_manifest(m: dict):
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    with open(MANIFEST, "w") as f:
+    os.makedirs(backup_root(), exist_ok=True)
+    with open(os.path.join(backup_root(), "manifest.json"), "w") as f:
         json.dump(m, f, indent=1)
 
 
 def backup_name(path: str) -> str:
     return path.replace("\\", "_").replace("/", "_")
+
+
+def execute(pkg_path: str, action: str, dry_run: bool = False, log=print) -> dict:
+    """Run `status` / `apply` / `revert` against `pkg_path`.
+
+    Returns a dict describing the package and the state of every target.
+    Raises PatchError when it refuses to act.
+    """
+    if action not in ("status", "apply", "revert"):
+        raise ValueError(f"unknown action {action!r}")
+    if not os.path.isfile(pkg_path):
+        raise PatchError(f"package not found: {pkg_path}")
+
+    writable = action in ("apply", "revert") and not dry_run
+    try:
+        pkg = Package(pkg_path, writable=writable)
+    except PermissionError:
+        raise PatchError("content.kspkg is locked - is the game running?")
+    except OSError as e:
+        raise PatchError(f"cannot open {pkg_path}: {e}")
+
+    try:
+        repl_e = pkg.index.get(REPLACEMENT.lower().encode())
+        if not repl_e:
+            raise PatchError(f"replacement mesh missing from package: {REPLACEMENT}")
+        repl = pkg.read(repl_e)
+
+        log(f"package  : {pkg_path}")
+        log(f"entries  : {len(pkg.index)} (index)")
+        log(f"template : {REPLACEMENT} ({len(repl)} bytes)")
+        log("")
+
+        manifest = load_manifest()
+        plan = []
+        for path in TARGETS:
+            e = pkg.index.get(path.lower().encode())
+            if not e:
+                log(f"  [skip] not in package: {path}")
+                plan.append({"path": path, "in_package": False, "patched": None,
+                             "size": 0, "offset": 0})
+                continue
+            cur = pkg.read(e)
+            patched = cur[:len(repl)] == repl and len(cur) == e.size
+            rec = manifest.get(path.lower())
+            backup_file = os.path.join(rec.get("backup_dir") or backup_root(), rec.get("backup", "")) \
+                if rec else ""
+            revertable = bool(rec and rec.get("offset") == e.offs
+                              and rec.get("size") == e.size
+                              and os.path.isfile(backup_file))
+            plan.append({"path": path, "in_package": True, "patched": patched,
+                         "revertable": revertable,
+                         "size": e.size, "offset": e.offs, "xored": e.xored})
+            note = "" if (not patched or revertable) else "  (no backup - revert needs Steam)"
+            log(f"  {'patched' if patched else 'clean  '}  {e.size:>9} B @ {e.offs:#012x}"
+                f"  {path}{note}")
+
+        result = {
+            "path": pkg_path,
+            "action": action,
+            "entries": len(pkg.index),
+            "template": REPLACEMENT,
+            "template_size": len(repl),
+            "targets": plan,
+            "changed": False,
+        }
+
+        if action == "status":
+            return result
+
+        if action == "apply":
+            for item in plan:
+                if not item["in_package"]:
+                    continue
+                e = pkg.index[item["path"].lower().encode()]
+                if item["patched"]:
+                    if item.get("revertable"):
+                        log(f"  already patched: {item['path']}")
+                    else:
+                        log(f"  already patched, no backup recorded: {item['path']}")
+                        log(f"    this tool cannot revert it. {STEAM_FIX}")
+                    continue
+                new = pad_protobuf(repl, e.size)
+                if len(new) != e.size:
+                    raise PatchError("internal error: size mismatch")
+                if dry_run:
+                    log(f"  [dry-run] would replace {item['path']} ({e.size} B)")
+                    continue
+                cur = pkg.read(e)
+                root = backup_root()
+                os.makedirs(root, exist_ok=True)
+                bpath = os.path.join(root, backup_name(item["path"]))
+                with open(bpath, "wb") as f:
+                    f.write(cur)
+                manifest[item["path"].lower()] = {
+                    "path": item["path"], "offset": e.offs, "size": e.size,
+                    "xored": bool(e.xored), "sha1": hashlib.sha1(cur).hexdigest(),
+                    "backup": os.path.basename(bpath), "backup_dir": root,
+                }
+                save_manifest(manifest)
+                pkg.fh.seek(e.offs)
+                pkg.fh.write(xor_bytes(new) if e.xored else new)
+                result["changed"] = True
+                log(f"  patched: {item['path']}")
+            if result["changed"]:
+                pkg.fh.flush()
+                os.fsync(pkg.fh.fileno())
+            return result
+
+        # revert
+        for item in plan:
+            if not item["in_package"]:
+                continue
+            e = pkg.index[item["path"].lower().encode()]
+            if not item["patched"]:
+                log(f"  not patched: {item['path']}")
+                continue
+            rec = manifest.get(item["path"].lower())
+            if not rec:
+                raise PatchError(
+                    f"no backup recorded for {item['path']}. {STEAM_FIX}")
+            if rec["offset"] != e.offs or rec["size"] != e.size:
+                raise PatchError(f"layout changed for {item['path']}. {STEAM_FIX}")
+            bpath = os.path.join(rec.get("backup_dir") or backup_root(), rec["backup"])
+            if not os.path.isfile(bpath):
+                raise PatchError(f"backup missing: {bpath}. {STEAM_FIX}")
+            with open(bpath, "rb") as f:
+                orig = f.read()
+            if hashlib.sha1(orig).hexdigest() != rec["sha1"]:
+                raise PatchError(f"backup checksum mismatch for {item['path']}. {STEAM_FIX}")
+            if dry_run:
+                log(f"  [dry-run] would restore {item['path']}")
+                continue
+            pkg.fh.seek(e.offs)
+            pkg.fh.write(xor_bytes(orig) if e.xored else orig)
+            result["changed"] = True
+            log(f"  restored: {item['path']}")
+        if result["changed"]:
+            pkg.fh.flush()
+            os.fsync(pkg.fh.fileno())
+        return result
+    finally:
+        pkg.fh.close()
 
 
 def main() -> int:
@@ -196,88 +372,12 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
-    if not os.path.isfile(a.pkg):
-        raise SystemExit(f"package not found: {a.pkg}")
-
-    writable = (a.apply or a.revert) and not a.dry_run
+    action = "status" if a.status else ("apply" if a.apply else "revert")
     try:
-        pkg = Package(a.pkg, writable=writable)
-    except PermissionError:
-        raise SystemExit("content.kspkg is locked - close Assetto Corsa EVO and retry")
-    repl_e = pkg.index.get(REPLACEMENT.lower().encode())
-    if not repl_e:
-        raise SystemExit(f"replacement mesh missing from package: {REPLACEMENT}")
-    repl = pkg.read(repl_e)
-
-    print(f"package  : {a.pkg}")
-    print(f"entries  : {len(pkg.index)} (index)")
-    print(f"template : {REPLACEMENT} ({len(repl)} bytes)")
-    print()
-
-    manifest = load_manifest()
-    plan = []
-    for path in TARGETS:
-        e = pkg.index.get(path.lower().encode())
-        if not e:
-            print(f"  [skip] not in package: {path}")
-            continue
-        cur = pkg.read(e)
-        key = path.lower()
-        patched = cur[:len(repl)] == repl and len(cur) == e.size
-        plan.append((path, e, patched))
-        print(f"  {'patched' if patched else 'clean  '}  {e.size:>9} B @ {e.offs:#012x}  {path}")
-
-    if a.status:
-        return 0
-
-    if a.apply:
-        for path, e, patched in plan:
-            if patched:
-                print(f"  already patched: {path}")
-                continue
-            new = pad_protobuf(repl, e.size)
-            if len(new) != e.size:
-                raise SystemExit("internal error: size mismatch")
-            if a.dry_run:
-                print(f"  [dry-run] would replace {path} ({e.size} B)")
-                continue
-            os.makedirs(BACKUP_DIR, exist_ok=True)
-            bpath = os.path.join(BACKUP_DIR, backup_name(path))
-            with open(bpath, "wb") as f:
-                f.write(cur := pkg.read(e))
-            manifest[path.lower()] = {
-                "path": path, "offset": e.offs, "size": e.size,
-                "xored": e.xored, "sha1": hashlib.sha1(cur).hexdigest(),
-                "backup": os.path.basename(bpath),
-            }
-            save_manifest(manifest)
-            pkg.fh.seek(e.offs)
-            pkg.fh.write(xor_bytes(new) if e.xored else new)
-            print(f"  patched: {path}")
-        return 0
-
-    if a.revert:
-        for path, e, patched in plan:
-            rec = manifest.get(path.lower())
-            if not patched:
-                print(f"  not patched: {path}")
-                continue
-            if not rec:
-                raise SystemExit(f"no backup recorded for {path}")
-            if rec["offset"] != e.offs or rec["size"] != e.size:
-                raise SystemExit(f"layout changed for {path}; cannot safely revert")
-            bpath = os.path.join(BACKUP_DIR, rec["backup"])
-            with open(bpath, "rb") as f:
-                orig = f.read()
-            if hashlib.sha1(orig).hexdigest() != rec["sha1"]:
-                raise SystemExit(f"backup checksum mismatch for {path}")
-            if a.dry_run:
-                print(f"  [dry-run] would restore {path}")
-                continue
-            pkg.fh.seek(e.offs)
-            pkg.fh.write(xor_bytes(orig) if e.xored else orig)
-            print(f"  restored: {path}")
-        return 0
+        execute(a.pkg, action, dry_run=a.dry_run)
+    except PatchError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     return 0
 
 

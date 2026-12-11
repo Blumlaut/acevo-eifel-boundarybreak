@@ -1,0 +1,2 @@
+# only needed to build the GUI exe
+pyinstaller>=6.6,<7

@@ -117,7 +117,12 @@ def main():
     print("       the release build. That is why --gameplay_area=false does nothing.")
     print()
 
-    off, rva, state = bb.locate(pe)
+    try:
+        off, rva, state = bb.locate(pe)
+    except bb.PatchError as e:
+        print(f"    locate failed: {e}")
+        print("    -> nothing to analyse; the code shape changed in this build.")
+        return 1
     f = fn_of(rva)
     print("[2] out-of-bounds predicate (located by signature)")
     print(f"    RVA {rva:#x}   file offset {off:#x}   state={state}")

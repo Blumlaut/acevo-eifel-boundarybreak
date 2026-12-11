@@ -1,0 +1,86 @@
+name: build-and-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows-exe:
+    name: Windows exe
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: |
+          python -m pip install --disable-pip-version-check --upgrade pip
+          python -m pip install "pyinstaller>=6.6,<7"
+
+      - name: Build single-file exe
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --noupx `
+            --name ACEVO-Eifel-BoundaryBreak `
+            patcher_gui.py
+          Get-ChildItem dist
+
+      - name: Smoke test the binary
+        run: |
+          $exe = "dist/ACEVO-Eifel-BoundaryBreak.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "selftest failed with exit code $($p.ExitCode)" }
+          Write-Host "selftest ok"
+
+      - name: Checksum
+        run: |
+          $exe = "dist/ACEVO-Eifel-BoundaryBreak.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  ACEVO-Eifel-BoundaryBreak.exe" |
+            Set-Content "dist/ACEVO-Eifel-BoundaryBreak.exe.sha256" -Encoding ascii
+          Get-Content "dist/ACEVO-Eifel-BoundaryBreak.exe.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ACEVO-Eifel-BoundaryBreak
+          path: |
+            dist/ACEVO-Eifel-BoundaryBreak.exe
+            dist/ACEVO-Eifel-BoundaryBreak.exe.sha256
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Eifel Boundary Break ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: .github/release-notes.md
+          files: |
+            dist/ACEVO-Eifel-BoundaryBreak.exe
+            dist/ACEVO-Eifel-BoundaryBreak.exe.sha256
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          make_latest: true
